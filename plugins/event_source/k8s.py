@@ -6,6 +6,7 @@ from typing import Any, Dict
 
 from kubernetes import client, config, dynamic, watch
 from kubernetes.client import api_client
+from kubernetes.client.rest import ApiException
 
 try:
     import urllib3
@@ -59,11 +60,39 @@ AUTH_ARG_SPEC = {
     "impersonate_groups": {"type": "list", "elements": "str"},
 }
 
+# A watch request is ended by the API server after this many seconds and is
+# then resumed from the last seen resourceVersion. Keeping it shorter than the
+# idle timeout of firewalls and load balancers between the activation and the
+# API server prevents them from silently dropping an idle watch connection.
+DEFAULT_WATCH_TIMEOUT = 180  # seconds
+DEFAULT_CONNECT_TIMEOUT = 30  # seconds
+# Extra time the client waits for data beyond watch_timeout before it treats
+# the connection as dead.
+READ_TIMEOUT_MARGIN = 60  # seconds
+MAX_RETRY_DELAY = 30  # seconds
+HTTP_GONE = 410  # HTTP status code
+
+# Returned by next() when the watch stream ends. StopIteration cannot be used
+# for this: asyncio turns it into a RuntimeError when it crosses an executor.
+_STREAM_END = object()
+
+
+def _get_positive_int(args: Dict[str, Any], name: str, default: int) -> int:
+    value = args.get(name, default)
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{name}' must be an integer, got {value!r}") from None
+    if value <= 0:
+        raise ValueError(f"'{name}' must be greater than 0, got {value}")
+    return value
+
 
 async def main(queue: asyncio.Queue, args: Dict[str, Any]):
     logger = logging.getLogger()
     logger.info("Running k8s eda source")
 
+    watcher = None
     try:
 
         api_version = args.get("api_version", "v1")
@@ -72,7 +101,19 @@ async def main(queue: asyncio.Queue, args: Dict[str, Any]):
         if api_version is None or args.get("kind") is None:
             raise Exception("'api_version' and 'kind' parameters must be provided")
 
-        watcher = watch.Watch()
+        watch_timeout = _get_positive_int(args, "watch_timeout", DEFAULT_WATCH_TIMEOUT)
+        read_timeout = _get_positive_int(
+            args, "read_timeout", watch_timeout + READ_TIMEOUT_MARGIN
+        )
+        connect_timeout = _get_positive_int(
+            args, "connect_timeout", DEFAULT_CONNECT_TIMEOUT
+        )
+        if read_timeout <= watch_timeout:
+            raise ValueError(
+                f"'read_timeout' ({read_timeout}) must be greater than "
+                f"'watch_timeout' ({watch_timeout})"
+            )
+        request_timeout = (connect_timeout, read_timeout)
 
         label_selector = args.get("label_selectors", [])
         field_selector = args.get("field_selectors", [])
@@ -93,7 +134,6 @@ async def main(queue: asyncio.Queue, args: Dict[str, Any]):
             field_selector = ",".join(field_selector)
 
         options = dict(
-            watcher=watcher,
             label_selector=label_selector,
             field_selector=field_selector,
         )
@@ -113,46 +153,97 @@ async def main(queue: asyncio.Queue, args: Dict[str, Any]):
 
         loop = asyncio.get_event_loop()
 
+        api = None
+        resource_version = None
+        retry_delay = 1
+
         while True:
+            watcher = watch.Watch()
             try:
-                api = await loop.run_in_executor(
-                    None,
-                    functools.partial(
-                        client.resources.get,
-                        api_version=api_version,
-                        kind=kind,
-                    ),
-                )
+                if api is None:
+                    api = await loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            client.resources.get,
+                            api_version=api_version,
+                            kind=kind,
+                        ),
+                    )
 
-                result = await loop.run_in_executor(
-                    None,
-                    functools.partial(client.get, api, **options),
-                )
-                options["resource_version"] = int(
-                    result["metadata"]["resourceVersion"]
-                )
+                if resource_version is None:
+                    result = await loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            client.get,
+                            api,
+                            _request_timeout=request_timeout,
+                            **options,
+                        ),
+                    )
+                    resource_version = result["metadata"]["resourceVersion"]
+                    logger.info(
+                        "Watching %s %s from resourceVersion %s",
+                        api_version,
+                        kind,
+                        resource_version,
+                    )
 
-                watch_iter = await loop.run_in_executor(
-                    None,
-                    functools.partial(client.watch, api, **options),
+                # timeout_seconds makes the API server end the watch cleanly
+                # before an idle connection can be dropped on the way.
+                # _request_timeout makes the client give up on a connection
+                # that was dropped without notice instead of blocking forever.
+                stream = watcher.stream(
+                    api.get,
+                    serialize=False,
+                    resource_version=resource_version,
+                    timeout_seconds=watch_timeout,
+                    allow_watch_bookmarks=True,
+                    _request_timeout=request_timeout,
+                    **options,
                 )
 
                 while True:
-                    try:
-                        e = await loop.run_in_executor(
-                            None, next, watch_iter
-                        )
-                    except StopIteration:
+                    e = await loop.run_in_executor(None, next, stream, _STREAM_END)
+                    if e is _STREAM_END:
                         break
-                    await queue.put(
-                        dict(type=e["type"], resource=e["raw_object"])
+                    retry_delay = 1
+                    obj = e["raw_object"]
+                    if e["type"] == "ERROR":
+                        raise ApiException(
+                            status=obj.get("code"),
+                            reason=obj.get("message"),
+                        )
+                    # Watch.stream does not track the resourceVersion of
+                    # unserialized events, so remember it here to resume from.
+                    resource_version = (
+                        obj.get("metadata", {}).get("resourceVersion")
+                        or resource_version
                     )
+                    if e["type"] == "BOOKMARK":
+                        continue
+                    await queue.put(dict(type=e["type"], resource=obj))
+
+                logger.debug(
+                    "Watch ended after timeout, resuming from resourceVersion %s",
+                    resource_version,
+                )
             except Exception as e:
+                if isinstance(e, ApiException) and e.status == HTTP_GONE:
+                    logger.warning(
+                        "resourceVersion %s is too old, listing %s %s again",
+                        resource_version,
+                        api_version,
+                        kind,
+                    )
+                    resource_version = None
+                    continue
                 logger.error("Exception caught: %s", e)
-                await asyncio.sleep(1)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, MAX_RETRY_DELAY)
     finally:
         logger.info("Stopping k8s eda source")
-        watcher.stop()
+        if watcher is not None:
+            watcher.stop()
 
 
 # Authentication functions from Kubernetes Core Module
