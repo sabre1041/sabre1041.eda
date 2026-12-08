@@ -123,6 +123,22 @@ Parameters
             <tr>
                 <td colspan="3">
                     <div class="ansibleOptionAnchor" id="parameter-"></div>
+                    <b>connect_timeout</b>
+                    <a class="ansibleOptionLink" href="#parameter-" title="Permalink to this option"></a>
+                    <div style="font-size: small">
+                        <span style="color: purple">integer</span>
+                    </div>
+                </td>
+                <td>
+                        <b>Default:</b><br/><div style="color: blue">30</div>
+                </td>
+                <td>
+                        <div>Seconds to wait for a connection to the API server to be established.</div>
+                </td>
+            </tr>
+            <tr>
+                <td colspan="3">
+                    <div class="ansibleOptionAnchor" id="parameter-"></div>
                     <b>context</b>
                     <a class="ansibleOptionLink" href="#parameter-" title="Permalink to this option"></a>
                     <div style="font-size: small">
@@ -410,6 +426,24 @@ Parameters
             <tr>
                 <td colspan="3">
                     <div class="ansibleOptionAnchor" id="parameter-"></div>
+                    <b>read_timeout</b>
+                    <a class="ansibleOptionLink" href="#parameter-" title="Permalink to this option"></a>
+                    <div style="font-size: small">
+                        <span style="color: purple">integer</span>
+                    </div>
+                </td>
+                <td>
+                        <b>Default:</b><br/><div style="color: blue"><em>watch_timeout</em> + 60</div>
+                </td>
+                <td>
+                        <div>Seconds to wait for data from the API server before the connection is considered dead and the watch is restarted.</div>
+                        <div>Detects watch connections that were dropped without notice, for example by a firewall or load balancer.</div>
+                        <div>Must be greater than <em>watch_timeout</em>.</div>
+                </td>
+            </tr>
+            <tr>
+                <td colspan="3">
+                    <div class="ansibleOptionAnchor" id="parameter-"></div>
                     <b>username</b>
                     <a class="ansibleOptionLink" href="#parameter-" title="Permalink to this option"></a>
                     <div style="font-size: small">
@@ -443,6 +477,23 @@ Parameters
                         <div style="font-size: small; color: darkgreen"><br/>aliases: verify_ssl</div>
                 </td>
             </tr>
+            <tr>
+                <td colspan="3">
+                    <div class="ansibleOptionAnchor" id="parameter-"></div>
+                    <b>watch_timeout</b>
+                    <a class="ansibleOptionLink" href="#parameter-" title="Permalink to this option"></a>
+                    <div style="font-size: small">
+                        <span style="color: purple">integer</span>
+                    </div>
+                </td>
+                <td>
+                        <b>Default:</b><br/><div style="color: blue">180</div>
+                </td>
+                <td>
+                        <div>Seconds after which the API server ends a watch request. The watch is then resumed from the last seen resourceVersion without missing events.</div>
+                        <div>Set it lower than the idle timeout of any firewall or load balancer between the event source and the API server, so that an idle watch connection is not dropped on the way.</div>
+                </td>
+            </tr>
     </table>
     <br/>
 
@@ -452,6 +503,7 @@ Notes
 
 .. note::
    - To avoid SSL certificate validation errors when ``validate_certs`` is *True*, the full certificate chain for the API server must be provided via ``ca_cert`` or in the kubeconfig file.
+   - If the ``resourceVersion`` to resume from is too old (HTTP 410 Gone), the objects are listed again and the watch starts from the current state. Changes made between the last received event and the new list are not sent as events.
 
 
 

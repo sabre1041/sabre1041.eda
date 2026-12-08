@@ -33,6 +33,19 @@ The following is an example of how to use the Kubernetes Event Source Plugin wit
         debug:                      
 ```
 
+### Firewalls and load balancers
+
+Firewalls and load balancers between the event source and the API server can silently drop a watch connection that carries no events for a while. To prevent this, the API server ends every watch request after `watch_timeout` seconds (default: 180) and the plugin resumes it from the last seen `resourceVersion`, so no events are lost. If no data arrives for `read_timeout` seconds (default: `watch_timeout` + 60), the connection is considered dead and the watch is restarted.
+
+Set `watch_timeout` below the shortest idle timeout on the path to the API server:
+
+```yaml
+    - sabre1041.eda.k8s:
+        api_version: v1
+        kind: ConfigMap
+        watch_timeout: 120
+```
+
 ## Building a Decision Environment that includes this library
 The instructions provided here are for Automation Platform 2.6
 
